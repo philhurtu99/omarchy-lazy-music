@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls as Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Item {
@@ -14,8 +15,8 @@ Item {
   property bool confirmDisconnect: false
   property string localError: ""
   readonly property Item keyboardFocusTarget: serverField
-  readonly property color fg: bar ? bar.foreground : Color.foreground
-  readonly property color dim: Color.muted
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color dim: Commons.Color.muted
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   implicitWidth: Style.space(380)

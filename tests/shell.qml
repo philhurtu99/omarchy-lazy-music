@@ -50,6 +50,7 @@ ShellRoot {
       function home() { view = "home"; action = "home" }
       function showArtists() { view = "artists"; action = "artists" }
       function showPlaylists() { view = "playlists"; action = "playlists" }
+      function showLiked() { view = "liked"; action = "liked" }
       function openAlbum(id) { view = "album"; action = "album"; argument = id }
       function openArtist(id) { view = "artist"; action = "artist"; argument = id }
       function openPlaylist(id) { view = "playlist"; action = "playlist"; argument = id }
@@ -333,8 +334,18 @@ ShellRoot {
         button("PLAYLISTS").forceActiveFocus()
         keyClick(Qt.Key_Space)
         compare(music.action, "playlists")
+        button("LIKED").forceActiveFocus()
+        verify(button("LIKED").x + button("LIKED").width <= panel.width)
+        keyClick(Qt.Key_Return)
+        compare(music.action, "liked")
+        compare(panel.entries.length, music.songs.length)
+        compare(panel.entries[0].kind, "song")
         keyClick(Qt.Key_Down)
         compare(panel.keyboardFocusTarget.activeFocus, true)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_Space)
+        compare(music.action, "play")
+        compare(music.argument, 1)
       }
 
       function test_mediaKeys() {

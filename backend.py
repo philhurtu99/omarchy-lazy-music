@@ -35,11 +35,13 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 SOCKET = RUNTIME_DIR / "mpv.sock"
 LOCK = RUNTIME_DIR / "lock"
 PROXY_INFO = RUNTIME_DIR / "stream-proxy.json"
-USER_AGENT = "LazyMusic/0.1.1"
+VERSION = "0.1.2"
+USER_AGENT = f"LazyMusic/{VERSION}"
 CLIENT = "OmarchyLazyMusic"
 PLAYLIST_PAGE_SIZE = 100
 ARTIST_PAGE_SIZE = 100
 MAX_PLAYLIST_RESPONSE_BYTES = 128_000_000
+MAX_QUEUE_INPUT_BYTES = 128_000_000
 MAX_SETUP_BYTES = 16_384
 MAX_PROXY_INFO_BYTES = 2_048
 
@@ -147,9 +149,10 @@ def api(endpoint, params=None, session=None):
     request = Request(api_url(endpoint, params, session), headers={"User-Agent": USER_AGENT,
                                                         "Accept": "application/json",
                                                         "Accept-Encoding": "gzip"})
-    limit = (MAX_PLAYLIST_RESPONSE_BYTES if endpoint == "getPlaylist" else
+    limit = (MAX_PLAYLIST_RESPONSE_BYTES if endpoint in ("getPlaylist", "getStarred2") else
              32_000_000 if endpoint == "getArtists" else 4_000_000)
-    data = read_json(request, limit, 90 if endpoint == "getPlaylist" else 30 if endpoint == "getArtists" else 12).get("subsonic-response", {})
+    timeout = 90 if endpoint == "getPlaylist" else 30 if endpoint in ("getArtists", "getStarred2") else 12
+    data = read_json(request, limit, timeout).get("subsonic-response", {})
     if not isinstance(data, dict):
         raise ValueError("Invalid Subsonic response")
     if data.get("status") != "ok":
@@ -162,7 +165,7 @@ def api(endpoint, params=None, session=None):
 def media_authorization(session):
     prefix = "Emby" if session["kind"] == "emby" else "MediaBrowser"
     base = (prefix + ' Client="Lazy Music", Device="Omarchy", '
-            'DeviceId="' + session["deviceId"] + '", Version="0.1.1"')
+            'DeviceId="' + session["deviceId"] + f'", Version="{VERSION}"')
     if session["kind"] == "emby":
         base += ', UserId="' + session.get("userId", "") + '"'
         return base
@@ -434,6 +437,11 @@ def media_catalog(command, argument=""):
         items = media_items(path, {"IncludeItemTypes": "Playlist", "Recursive": "true",
                                        "SortBy": "SortName"}, media_playlist)
         return {"ok": True, "kind": "playlists", "playlists": items}
+    if command == "liked":
+        items = media_items(path, {"IncludeItemTypes": "Audio", "Recursive": "true",
+                                  "Filters": "IsFavorite", "SortBy": "SortName",
+                                  "SortOrder": "Ascending"}, media_song)
+        return {"ok": True, "kind": "liked", "songs": items}
     if command in ("playlist", "playlistPage", "playlistRefresh"):
         if command == "playlistPage":
             request = json.loads(argument)
@@ -642,6 +650,12 @@ def catalog(command, argument=""):
     if command == "playlists":
         data = api("getPlaylists").get("playlists", {})
         return {"ok": True, "kind": "playlists", "playlists": [playlist(x) for x in data.get("playlist", [])]}
+    if command == "liked":
+        data = api("getStarred2").get("starred2", {})
+        tracks = [song(item) | {"favorite": True} for item in (data.get("song") or [])
+                  if isinstance(item, dict) and item.get("id")]
+        tracks.sort(key=lambda track: (track["title"].casefold(), track["artist"].casefold()))
+        return {"ok": True, "kind": "liked", "songs": tracks}
     if command == "playlist":
         return playlist_page(argument[:500], 0)
     if command == "playlistRefresh":
@@ -1008,7 +1022,7 @@ def control(command, argument=""):
         return status(state)
     if command == "play":
         request = json.loads(argument)
-        tracks = [song(x) for x in request.get("songs", [])[:200] if isinstance(x, dict) and x.get("id")]
+        tracks = [song(x) for x in request.get("songs", []) if isinstance(x, dict) and x.get("id")]
         index = int(request.get("index", 0))
         if not tracks or not 0 <= index < len(tracks):
             raise ValueError("No track selected")
@@ -1105,7 +1119,7 @@ def main():
         elif command == "setFavorite":
             result = set_favorite(argument)
         elif command in ("albums", "search", "artists", "artistsPage", "artistsRefresh", "artist",
-                       "album", "playlists", "playlist", "playlistPage", "playlistRefresh", "ping"):
+                       "album", "playlists", "liked", "playlist", "playlistPage", "playlistRefresh", "ping"):
             result = catalog(command, argument)
         elif command in ("playAlbum", "playArtist"):
             if not argument:
@@ -1116,6 +1130,11 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 result = start_shuffled_tracks(tracks)
         else:
+            if command == "play" and len(sys.argv) == 2:
+                payload = sys.stdin.buffer.readline(MAX_QUEUE_INPUT_BYTES + 1)
+                if not payload or len(payload) > MAX_QUEUE_INPUT_BYTES:
+                    raise ValueError("Playback queue data is missing or too large")
+                argument = payload
             private_dir(RUNTIME_DIR)
             with open(LOCK, "a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)

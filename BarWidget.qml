@@ -1,10 +1,10 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
-import qs.Ui
+import qs.Commons as Commons
+import qs.Ui as Ui
 
-BarWidget {
+Ui.BarWidget {
   id: root
   moduleName: "lazymusic.player"
 
@@ -39,7 +39,7 @@ BarWidget {
     musicService: root.service
     text: "󰎆"
     useActiveColor: false
-    foreground: root.bar ? root.bar.barForeground : Color.foreground
+    foreground: root.bar ? root.bar.barForeground : Commons.Color.foreground
     onPressed: function(b) {
       if (b === Qt.RightButton && root.service) root.service.togglePlayback()
       else if (b === Qt.MiddleButton && root.service) root.service.next()
@@ -47,15 +47,15 @@ BarWidget {
     }
   }
 
-  KeyboardPanel {
+  Ui.KeyboardPanel {
     id: kpanel
     anchorItem: button
     owner: root
     bar: root.bar
     open: root.opened
     focusTarget: contentLoader.item ? contentLoader.item.keyboardFocusTarget : panelHost
-    contentWidth: kpanel.fittedContentWidth(Style.space(380))
-    contentHeight: kpanel.fittedContentHeight(contentLoader.item ? contentLoader.item.implicitHeight : Style.space(300))
+    contentWidth: kpanel.fittedContentWidth(Commons.Style.space(380))
+    contentHeight: kpanel.fittedContentHeight(contentLoader.item ? contentLoader.item.implicitHeight : Commons.Style.space(300))
 
     Item {
       id: panelHost

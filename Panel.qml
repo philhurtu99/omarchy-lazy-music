@@ -4,6 +4,7 @@ import Quickshell
 import Quickshell.Io
 import QtQuick.Controls as Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Item {
@@ -18,8 +19,8 @@ Item {
   readonly property var entries: catalogEntries()
   // F5/F6/F7 and media keys are ignored while this flag file exists.
   property bool mediaKeysEnabled: true
-  readonly property color fg: bar ? bar.foreground : Color.foreground
-  readonly property color dim: Color.muted
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color dim: Commons.Color.muted
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property var currentSong: service ? service.song : null
   readonly property bool hasSong: !!currentSong
@@ -42,7 +43,7 @@ Item {
     if (service.view === "search" || service.view === "artists") append("artist", service.artists)
     if (service.view === "home" || service.view === "search" || service.view === "artist") append("album", service.albums)
     if (service.view === "playlists") append("playlist", service.playlists)
-    if (service.view === "album" || service.view === "playlist" || service.view === "search") append("song", service.songs)
+    if (service.view === "album" || service.view === "playlist" || service.view === "liked" || service.view === "search") append("song", service.songs)
     return rows
   }
 
@@ -211,7 +212,7 @@ Item {
       Text {
         textFormat: Text.PlainText
         text: panel.service && panel.service.playing ? "●" : "○"
-        color: panel.service && panel.service.playing ? Color.accent : panel.dim
+        color: panel.service && panel.service.playing ? Commons.Color.accent : panel.dim
         font.family: panel.fontFamily
         font.pixelSize: Style.font.caption
         anchors.verticalCenter: parent.verticalCenter
@@ -258,7 +259,7 @@ Item {
         implicitWidth: iconSize + horizontalPadding * 2 + _reservedBorderLeft + _reservedBorderRight
         implicitHeight: iconSize + verticalPadding * 2 + _reservedBorderTop + _reservedBorderBottom
         tooltipText: liked ? "Unlike song" : "Like song"
-        foreground: liked ? Color.accent : panel.fg
+        foreground: liked ? Commons.Color.accent : panel.fg
         fontFamily: panel.fontFamily
         iconSize: Style.font.subtitle
         enabled: panel.hasSong && panel.service && !panel.service.favoriteBusyId
@@ -273,7 +274,7 @@ Item {
           ShapePath {
             strokeColor: currentFavorite.foreground
             strokeWidth: 1.7
-            fillColor: currentFavorite.liked ? Color.accent : "transparent"
+            fillColor: currentFavorite.liked ? Commons.Color.accent : "transparent"
             joinStyle: ShapePath.RoundJoin
             PathSvg {
               path: "M 12 21 C 10 19 3 14 2 9 C 1 3 8 1 12 6 C 16 1 23 3 22 9 C 21 14 14 19 12 21 Z"
@@ -299,7 +300,7 @@ Item {
           width: parent.width * Math.max(0, Math.min(1, panel.service ? panel.service.position / Math.max(1, panel.service.duration) : 0))
           height: parent.height
           radius: parent.radius
-          color: Color.accent
+          color: Commons.Color.accent
         }
 
         MouseArea {
@@ -436,6 +437,18 @@ Item {
           if (panel.service) panel.service.showPlaylists()
         }
       }
+      Button {
+        focusable: true
+        text: "LIKED"
+        selected: panel.service && panel.service.view === "liked"
+        foreground: panel.fg
+        fontFamily: panel.fontFamily
+        onClicked: {
+          searchDelay.stop()
+          searchField.text = ""
+          if (panel.service) panel.service.showLiked()
+        }
+      }
     }
 
     Row {
@@ -494,6 +507,7 @@ Item {
         : panel.service && panel.service.view === "artists" ? "ARTISTS"
         : panel.service && panel.service.view === "playlist" ? panel.service.playlistName
         : panel.service && panel.service.view === "playlists" ? "PLAYLISTS"
+        : panel.service && panel.service.view === "liked" ? "LIKED SONGS"
         : panel.service && panel.service.view === "search" ? "SEARCH RESULTS" : "RECENT ALBUMS"
       color: panel.dim
       font.family: panel.fontFamily
@@ -731,10 +745,10 @@ Item {
         Rectangle {
           anchors.fill: parent
           radius: Style.cornerRadius
-          color: Color.accent
+          color: Commons.Color.accent
           opacity: entryRow.selected ? 0.22 : entryMouse.containsMouse ? 0.13 : 0
           border.width: entryRow.selected ? 1 : 0
-          border.color: Color.accent
+          border.color: Commons.Color.accent
         }
         Column {
           anchors.verticalCenter: parent.verticalCenter

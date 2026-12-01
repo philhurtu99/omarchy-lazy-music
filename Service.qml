@@ -81,6 +81,12 @@ Item {
     request("playlists", "")
   }
 
+  function showLiked() {
+    view = "liked"
+    songs = []
+    request("liked", "")
+  }
+
   function showArtists(offset) {
     view = "artists"
     albums = []
@@ -152,6 +158,7 @@ Item {
     if (view === "home") request("albums", "")
     else if (view === "artists") request(artistOffset ? "artistsPage" : "artists", String(artistOffset))
     else if (view === "playlists") request("playlists", "")
+    else if (view === "liked") request("liked", "")
     else if (view === "artist" && currentArtistId) request("artist", currentArtistId)
     else if (view === "album" && currentAlbumId) request("album", currentAlbumId)
     else if (view === "playlist" && playlistId)
@@ -169,40 +176,34 @@ Item {
     request("playlistRefresh", playlistId)
   }
 
-  function playPlaylistShuffled() {
-    if (view !== "playlist" || songs.length === 0 || shuffleProcess.running) return
-    shuffleBusy = true
+  function startQueue(action, argument, input) {
+    if (queueProcess.running) return
+    shuffleBusy = action !== "play" && action !== "playPlaylistAt"
     error = ""
-    shuffleProcess.command = ["python3", helper, "playPlaylist", JSON.stringify({ id: playlistId })]
-    shuffleProcess.revision = sessionRevision
-    shuffleProcess.running = true
+    queueProcess.input = input || ""
+    queueProcess.command = argument === undefined ? ["python3", helper, action]
+      : ["python3", helper, action, argument]
+    queueProcess.revision = sessionRevision
+    queueProcess.running = true
+  }
+
+  function playPlaylistShuffled() {
+    if (view !== "playlist" || songs.length === 0) return
+    startQueue("playPlaylist", JSON.stringify({ id: playlistId }))
   }
 
   function playAlbumShuffled() {
-    if (view !== "album" || !currentAlbumId || songs.length === 0 || shuffleProcess.running) return
-    shuffleBusy = true
-    error = ""
-    shuffleProcess.command = ["python3", helper, "playAlbum", currentAlbumId]
-    shuffleProcess.revision = sessionRevision
-    shuffleProcess.running = true
+    if (view !== "album" || !currentAlbumId || songs.length === 0) return
+    startQueue("playAlbum", currentAlbumId)
   }
 
   function playArtistShuffled() {
-    if (view !== "artist" || !currentArtistId || albums.length === 0 || shuffleProcess.running) return
-    shuffleBusy = true
-    error = ""
-    shuffleProcess.command = ["python3", helper, "playArtist", currentArtistId]
-    shuffleProcess.revision = sessionRevision
-    shuffleProcess.running = true
+    if (view !== "artist" || !currentArtistId || albums.length === 0) return
+    startQueue("playArtist", currentArtistId)
   }
 
   function shuffleLibrary() {
-    if (shuffleProcess.running) return
-    shuffleBusy = true
-    error = ""
-    shuffleProcess.command = ["python3", helper, "playRandom"]
-    shuffleProcess.revision = sessionRevision
-    shuffleProcess.running = true
+    startQueue("playRandom")
   }
 
   function beginSetup() {
@@ -271,18 +272,11 @@ Item {
   }
 
   function playAt(index) {
-    if (index < 0 || index >= songs.length) return
+    if (queueProcess.running || index < 0 || index >= songs.length) return
     if (view === "playlist")
-      Quickshell.execDetached(["python3", helper, "playPlaylistAt", JSON.stringify({ id: playlistId, index: playlistOffset + index })])
+      startQueue("playPlaylistAt", JSON.stringify({ id: playlistId, index: playlistOffset + index }))
     else
-      Quickshell.execDetached(["python3", helper, "play", JSON.stringify({ songs: songs, index: index, shuffle: false })])
-    song = songs[index]
-    playing = true
-    paused = false
-    shuffled = false
-    playbackError = ""
-    position = 0
-    queueLength = view === "playlist" ? playlistTotal : songs.length
+      startQueue("play", undefined, JSON.stringify({ songs: songs, index: index }))
   }
 
   function control(action, argument) {
@@ -313,9 +307,23 @@ Item {
         nextSongs[i] = Object.assign({}, nextSongs[i], { favorite: favorite })
       }
     }
-    songs = nextSongs
+    songs = view === "liked" && !favorite
+      ? nextSongs.filter(function(track) { return String(track.id) !== trackId }) : nextSongs
     if (song && String(song.id) === trackId)
       song = Object.assign({}, song, { favorite: favorite })
+    if (view === "liked" && (favorite || loading)) request("liked", "")
+  }
+
+  function applyStatus(result) {
+    song = result.song || null
+    playing = result.playing === true
+    paused = result.paused === true
+    position = Number(result.position || 0)
+    duration = Number(result.duration || 0)
+    queueLength = Number(result.queueLength || 0)
+    shuffled = result.shuffled === true
+    radioMode = result.radioMode === true
+    playbackError = result.playbackError || ""
   }
 
   Process {
@@ -413,25 +421,27 @@ Item {
   }
 
   Process {
-    id: shuffleProcess
+    id: queueProcess
     property int revision: 0
-    stdout: StdioCollector { id: shuffleOutput; waitForEnd: true }
+    property string input: ""
+    stdinEnabled: true
+    stdout: StdioCollector { id: queueOutput; waitForEnd: true }
+    onStarted: {
+      if (input) write(input + "\n")
+      input = ""
+    }
     onExited: {
+      input = ""
       if (!root.configured || revision !== root.sessionRevision) {
         root.shuffleBusy = false
         return
       }
       try {
-        var result = JSON.parse(shuffleOutput.text)
-        if (!result.ok) root.error = result.error || "Shuffle failed"
-        else {
-          root.song = result.song || null
-          root.shuffled = result.shuffled === true
-          root.radioMode = result.radioMode === true
-          root.playbackError = result.playbackError || ""
-        }
+        var result = JSON.parse(queueOutput.text)
+        if (result.ok) root.applyStatus(result)
+        else root.error = result.error || "Could not start playback"
       } catch (e) {
-        root.error = "Shuffle failed"
+        root.error = "Could not start playback"
       }
       root.shuffleBusy = false
     }
@@ -459,7 +469,7 @@ Item {
             root.artistOffset = Number(result.offset || 0)
           }
           if (result.kind === "playlists") root.playlists = result.playlists || []
-          if (result.kind === "search" || result.kind === "album" || result.kind === "playlist" || result.kind === "playlistPage" || result.kind === "playlistRefresh") root.songs = result.songs || []
+          if (result.kind === "search" || result.kind === "album" || result.kind === "liked" || result.kind === "playlist" || result.kind === "playlistPage" || result.kind === "playlistRefresh") root.songs = result.songs || []
           if (result.kind === "album") {
             root.albumName = result.name || "Album"
             root.albumArtist = result.artist || ""
@@ -495,16 +505,7 @@ Item {
       if (!root.configured || revision !== root.sessionRevision) return
       try {
         var result = JSON.parse(statusOutput.text)
-        if (!result.ok) return
-        root.song = result.song || null
-        root.playing = result.playing === true
-        root.paused = result.paused === true
-        root.position = Number(result.position || 0)
-        root.duration = Number(result.duration || 0)
-        root.queueLength = Number(result.queueLength || 0)
-        root.shuffled = result.shuffled === true
-        root.radioMode = result.radioMode === true
-        root.playbackError = result.playbackError || ""
+        if (result.ok) root.applyStatus(result)
       } catch (e) { }
     }
   }
