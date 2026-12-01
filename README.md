@@ -69,6 +69,14 @@ install -m 755 examples/lazy-music-fkeys-toggle ~/.local/bin/
 
 Shell commands: `omarchy-shell shell summon lazymusic.player '{}'` and `omarchy-shell shell hide lazymusic.player`. To reopen server setup, use the **Server** button or `qs ipc -p /usr/share/omarchy/shell call lazymusic.player setup`.
 
+## Update
+
+Stop playback before updating so the new version starts a fresh player and audio relay.
+
+```sh
+omarchy plugin update lazymusic.player
+```
+
 ## Uninstall
 
 Stop playback before removing the plugin. Use **Stop** in the panel, or run:
@@ -86,9 +94,9 @@ rm -f ~/.config/omarchy/lazy-music/session.json
 
 ## Data and security
 
-The plugin runs with your user permissions inside the shared Omarchy shell. It sends your credentials only to the configured server during setup. Catalog requests and Jellyfin/Emby playback reject redirects to another origin. Subsonic authentication parameters are part of request URLs, as required by its API, so use HTTPS and consider server or reverse proxy access logs. Jellyfin and Emby use authorization headers for catalog and playback requests. For playback, a local audio relay sends those headers to the configured server; mpv receives only a loopback URL with a temporary access code.
+The plugin runs with your user permissions inside the shared Omarchy shell. Catalog and playback requests verify HTTPS certificates and reject redirects to another origin. Subsonic sends authentication parameters in the request URL. If you operate the server or its reverse proxy, redact query strings from access logs to protect the token. Jellyfin and Emby use authorization headers. Enable HTTP only for a trusted local server.
 
-Playback runs through local `mpv` and a Unix socket inside a `0700` runtime directory. The Jellyfin/Emby relay is a separate Python process bound to `127.0.0.1`, with its access code in a `0600` runtime file. Stop closes `mpv` and the relay. mpv starts without user scripts or configuration. Queue state in `~/.local/state/omarchy-lazy-music/` and the private playlist cache in `~/.cache/omarchy-lazy-music/` contain track metadata, but no credentials. A very large Subsonic playlist may take time on its first fetch; the response is bounded at 128 MB. Jellyfin and Emby collections are fetched in pages.
+For all servers, the Python audio relay sends authentication to the configured server. `mpv` receives a loopback URL with a temporary access code and is controlled through a Unix socket in a `0700` runtime directory. The relay listens only on `127.0.0.1`, limits concurrent connections and idle time, and stores its access code in a `0600` runtime file. **Stop** closes the player and relay. The queue and private playlist cache contain track metadata. Subsonic playlist responses are bounded at 128 MB. Jellyfin and Emby collections are fetched in pages.
 
 ## Validate
 

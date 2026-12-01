@@ -13,15 +13,17 @@ from pathlib import Path
 import random
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 PLUGIN_HOME = Path.home() / ".config/omarchy/lazy-music"
@@ -34,8 +36,10 @@ ARTIST_CACHE_DIR = Path.home() / ".cache/omarchy-lazy-music/artists"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "omarchy-lazy-music"
 SOCKET = RUNTIME_DIR / "mpv.sock"
 LOCK = RUNTIME_DIR / "lock"
-PROXY_INFO = RUNTIME_DIR / "stream-proxy.json"
-VERSION = "0.1.2"
+PROXY_LOCK = RUNTIME_DIR / "stream-relay.lock"
+PROXY_INFO = RUNTIME_DIR / "stream-relay.json"
+LEGACY_PROXY_INFO = RUNTIME_DIR / "stream-proxy.json"
+VERSION = "0.1.3"
 USER_AGENT = f"LazyMusic/{VERSION}"
 CLIENT = "OmarchyLazyMusic"
 PLAYLIST_PAGE_SIZE = 100
@@ -44,6 +48,10 @@ MAX_PLAYLIST_RESPONSE_BYTES = 128_000_000
 MAX_QUEUE_INPUT_BYTES = 128_000_000
 MAX_SETUP_BYTES = 16_384
 MAX_PROXY_INFO_BYTES = 2_048
+MAX_RELAY_CLIENTS = 8
+RELAY_CLIENT_TIMEOUT = 10
+RELAY_UPSTREAM_TIMEOUT = 30
+LOOPBACK_HOST = "127.0.0.1"
 
 
 class SameOriginRedirect(HTTPRedirectHandler):
@@ -55,6 +63,7 @@ class SameOriginRedirect(HTTPRedirectHandler):
 
 
 HTTP = build_opener(SameOriginRedirect)
+LOOPBACK_HTTP = build_opener(ProxyHandler({}), SameOriginRedirect)
 
 
 def private_dir(path):
@@ -720,7 +729,23 @@ def media_stream_url(session, track_id):
                       "MaxStreamingBitrate": 140_000_000}, session)
 
 
+def stream_request(session, track_id, byte_range):
+    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    if byte_range:
+        headers["Range"] = byte_range
+    if session["kind"] == "subsonic":
+        url = api_url("stream", {"id": track_id}, session)
+    else:
+        url = media_stream_url(session, track_id)
+        headers["Authorization"] = media_authorization(session)
+        if session["kind"] == "emby":
+            headers["X-Emby-Token"] = session["accessToken"]
+    return Request(url, headers=headers)
+
+
 class StreamProxyHandler(BaseHTTPRequestHandler):
+    timeout = RELAY_CLIENT_TIMEOUT
+
     def log_message(self, _format, *_args):
         pass
 
@@ -731,9 +756,14 @@ class StreamProxyHandler(BaseHTTPRequestHandler):
         self.handle_stream()
 
     def handle_stream(self):
-        path = urlsplit(self.path)
+        try:
+            path = urlsplit(self.path)
+        except ValueError:
+            self.send_error(400)
+            return
         parts = path.path.lstrip("/").split("/", 1)
-        if path.query or len(parts) != 2 or not hmac.compare_digest(parts[0], self.server.nonce):
+        if (path.query or len(parts) != 2 or not parts[0].isascii() or
+                not hmac.compare_digest(parts[0], self.server.nonce)):
             self.send_error(404)
             return
         route = parts[1]
@@ -758,38 +788,60 @@ class StreamProxyHandler(BaseHTTPRequestHandler):
             self.send_error(416)
             return
         try:
-            session = read_session()
-            if session["kind"] not in ("jellyfin", "emby"):
-                raise ValueError("Unsupported server type")
-            headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity",
-                       "Authorization": media_authorization(session)}
-            if session["kind"] == "emby":
-                headers["X-Emby-Token"] = session["accessToken"]
-            if byte_range:
-                headers["Range"] = byte_range
-            request = Request(media_stream_url(session, track_id), headers=headers)
-            with HTTP.open(request, timeout=30) as response:
+            request = stream_request(read_session(), track_id, byte_range)
+            response = self.server.upstream.open(request, timeout=RELAY_UPSTREAM_TIMEOUT)
+        except HTTPError as error:
+            with error:
+                self.send_error(error.code)
+            return
+        except (OSError, ValueError, HTTPException):
+            self.send_error(502, "Upstream unavailable")
+            return
+        try:
+            with response:
                 self.send_response(response.status)
                 for name in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                    if value := response.headers.get(name):
+                    value = response.headers.get(name)
+                    if value and "\r" not in value and "\n" not in value:
                         self.send_header(name, value)
                 self.end_headers()
                 if self.command == "GET":
                     while chunk := response.read(65_536):
                         self.wfile.write(chunk)
-        except HTTPError as error:
-            self.send_error(error.code)
-        except (BrokenPipeError, ConnectionResetError):
+        except (OSError, HTTPException):
+            # Headers may already have been sent.
             pass
-        except (OSError, ValueError, URLError):
-            self.send_error(502, "Upstream unavailable")
 
 
-def read_proxy_info():
+class StreamProxyServer(ThreadingHTTPServer):
+    def __init__(self):
+        self.nonce = os.urandom(24).hex()
+        self.connection_slots = threading.BoundedSemaphore(MAX_RELAY_CLIENTS)
+        self.upstream = build_opener(HTTPSHandler(context=ssl.create_default_context()), SameOriginRedirect)
+        super().__init__((LOOPBACK_HOST, 0), StreamProxyHandler)
+
+    def process_request(self, request, client_address):
+        if not self.connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
+
+
+def read_proxy_info(path):
     try:
-        if PROXY_INFO.is_symlink() or PROXY_INFO.stat().st_size > MAX_PROXY_INFO_BYTES:
+        if path.is_symlink() or path.stat().st_size > MAX_PROXY_INFO_BYTES:
             return None
-        info = json.loads(PROXY_INFO.read_text())
+        info = json.loads(path.read_text())
         port, nonce = info.get("port"), info.get("nonce")
         if isinstance(port, int) and 0 < port < 65536 and isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{48}", nonce):
             return info
@@ -799,68 +851,66 @@ def read_proxy_info():
 
 
 def proxy_request(info, action):
-    url = f"http://127.0.0.1:{info['port']}/{info['nonce']}/{action}"
-    with HTTP.open(Request(url), timeout=0.5) as response:
-        return response.status == 204
+    url = f"http://{LOOPBACK_HOST}:{info['port']}/{info['nonce']}/{action}"
+    try:
+        with LOOPBACK_HTTP.open(Request(url), timeout=0.5) as response:
+            return response.status == 204
+    except (OSError, ValueError, HTTPException):
+        return False
 
 
 def ensure_stream_proxy():
     private_dir(RUNTIME_DIR)
-    info = read_proxy_info()
-    if info:
-        try:
-            if proxy_request(info, "health"):
-                return info
-        except (OSError, ValueError, URLError):
-            pass
-    PROXY_INFO.unlink(missing_ok=True)
+    info = read_proxy_info(PROXY_INFO)
+    if info and proxy_request(info, "health"):
+        return info
+    legacy_info = read_proxy_info(LEGACY_PROXY_INFO)
+    if legacy_info:
+        proxy_request(legacy_info, "shutdown")
     process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "streamProxy"],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, start_new_session=True)
-    for _ in range(30):
-        time.sleep(0.1)
-        info = read_proxy_info()
-        if info:
-            try:
-                if proxy_request(info, "health"):
-                    return info
-            except (OSError, ValueError, URLError):
-                pass
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        info = read_proxy_info(PROXY_INFO)
+        if info and proxy_request(info, "health"):
+            return info
         if process.poll() is not None:
             break
+        time.sleep(0.1)
     if process.poll() is None:
         process.terminate()
     raise RuntimeError("Local audio relay did not start")
 
 
 def stop_stream_proxy():
-    info = read_proxy_info()
-    if info:
-        try:
+    for path in (PROXY_INFO, LEGACY_PROXY_INFO):
+        info = read_proxy_info(path)
+        if info:
             proxy_request(info, "shutdown")
-        except (OSError, ValueError, URLError):
-            pass
 
 
 def run_stream_proxy():
     private_dir(RUNTIME_DIR)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), StreamProxyHandler)
-    server.daemon_threads = True
-    server.nonce = os.urandom(24).hex()
-    info = {"pid": os.getpid(), "port": server.server_address[1], "nonce": server.nonce}
-    temporary = RUNTIME_DIR / f"stream-proxy.{os.getpid()}.tmp"
-    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        with os.fdopen(fd, "w") as output:
-            json.dump(info, output)
-        os.replace(temporary, PROXY_INFO)
-        server.serve_forever(poll_interval=0.2)
-    finally:
-        server.server_close()
-        temporary.unlink(missing_ok=True)
-        current = read_proxy_info()
-        if current and current.get("pid") == os.getpid():
-            PROXY_INFO.unlink(missing_ok=True)
+    with open(PROXY_LOCK, "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        with StreamProxyServer() as server:
+            info = {"pid": os.getpid(), "port": server.server_address[1], "nonce": server.nonce}
+            temporary = RUNTIME_DIR / f"stream-relay.{os.getpid()}.tmp"
+            fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(fd, "w") as output:
+                    json.dump(info, output)
+                os.replace(temporary, PROXY_INFO)
+                server.serve_forever(poll_interval=0.2)
+            finally:
+                temporary.unlink(missing_ok=True)
+                current = read_proxy_info(PROXY_INFO)
+                if current and current.get("pid") == os.getpid():
+                    PROXY_INFO.unlink(missing_ok=True)
 
 
 def mpv_command(command, timeout=2):
@@ -898,12 +948,16 @@ def ensure_mpv():
         SOCKET.unlink()
     except FileNotFoundError:
         pass
+    # The player only needs the local relay. Keep the relay URL out of HTTP proxies.
+    environment = {key: value for key, value in os.environ.items()
+                   if key.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
     subprocess.Popen(
         ["mpv", "--no-config", "--ytdl=no", "--idle=yes", "--no-terminal", "--no-video", "--audio-display=no",
+         "--tls-verify=yes", "--access-references=no", "--autoload-files=no",
          "--input-ipc-server=" + str(SOCKET), "--user-agent=" + USER_AGENT,
          "--msg-level=all=error"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        start_new_session=True, env=environment,
     )
     for _ in range(25):
         time.sleep(0.08)
@@ -923,13 +977,10 @@ def start_current(state):
     state["song"] = queue[index]
     state["queueLength"] = len(queue)
     track_id = queue[index]["id"]
+    read_session()
     ensure_mpv()
-    session = read_session()
-    if session["kind"] in ("jellyfin", "emby"):
-        proxy = ensure_stream_proxy()
-        url = f"http://127.0.0.1:{proxy['port']}/{proxy['nonce']}/audio/{quote(track_id, safe='')}"
-    else:
-        url = api_url("stream", {"id": track_id}, session)
+    proxy = ensure_stream_proxy()
+    url = f"http://{LOOPBACK_HOST}:{proxy['port']}/{proxy['nonce']}/audio/{quote(track_id, safe='')}"
     if mpv_command(["set_property", "http-header-fields", []]) is None:
         raise RuntimeError("mpv could not clear stream headers")
     if mpv_command(["loadfile", url, "replace"]) is None:
